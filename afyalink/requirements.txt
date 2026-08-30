@@ -1,0 +1,11 @@
+fastapi
+uvicorn[standard]
+sqlalchemy
+scikit-learn
+pandas
+joblib
+apscheduler
+python-multipart
+# Optional — only needed for real SMS sending (not mock mode):
+# africastalking
+python-dotenv

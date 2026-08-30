@@ -1,0 +1,24 @@
+"""
+Database engine/session setup.
+Uses SQLite by default for zero-config local running.
+To move to Postgres: change DATABASE_URL to something like
+'postgresql://user:pass@host/dbname' — the SQLAlchemy models are compatible.
+"""
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker, declarative_base
+import os
+
+DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./afyalink.db")
+
+connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
+engine = create_engine(DATABASE_URL, connect_args=connect_args)
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+Base = declarative_base()
+
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
