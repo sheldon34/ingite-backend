@@ -51,14 +51,25 @@ READINGS = []  # list of {patient_phone, glucose, systolic, diastolic, timestamp
 
 REGIONS = ["Nairobi", "Central", "Coast", "Eastern", "North Eastern", "Nyanza", "Rift Valley", "Western"]
 COUNTIES_BY_REGION = {
-    "Rift Valley": ["Nakuru", "Uasin Gishu", "Kericho", "Bomet", "Turkana", "West Pokot"],
+    "Rift Valley": ["Nakuru", "Uasin Gishu", "Kericho", "Bomet", "Turkana", "West Pokot", "Nandi", "Trans Nzoia", "Narok", "Kajiado", "Baringo", "Elgeyo-Marakwet", "Samburu", "Laikipia"],
     "Nyanza": ["Kisumu", "Siaya", "Homa Bay", "Migori", "Kisii", "Nyamira"],
     "Coast": ["Mombasa", "Kwale", "Kilifi", "Tana River", "Lamu", "Taita-Taveta"],
-    # ... extend with the remaining regions/counties as needed
+    "Central": ["Kiambu", "Nyeri", "Murang'a", "Kirinyaga", "Nyandarua"],
+    "Nairobi": ["Nairobi"],
+    "Western": ["Kakamega", "Bungoma", "Busia", "Vihiga"],
+    "Eastern": ["Machakos", "Kitui", "Makueni", "Embu", "Meru", "Tharaka-Nithi", "Isiolo", "Marsabit"],
+    "North Eastern": ["Garissa", "Wajir", "Mandera"],
 }
 FOOD_ZONE_MAP = {
-    "Rift Valley": "rift_valley", "Nyanza": "nyanza", "Coast": "coast",
-}  # default fallback below is "generic"
+    "Rift Valley": "rift_valley",
+    "Nyanza": "nyanza",
+    "Coast": "coast",
+    "Central": "central",
+    "Nairobi": "central",
+    "Western": "western",
+    "Eastern": "eastern",
+    "North Eastern": "eastern",
+}
 
 
 # --------------------------------------------------------------------------

@@ -6,6 +6,7 @@ pandas
 joblib
 apscheduler
 python-multipart
-# Optional — only needed for real SMS sending (not mock mode):
-# africastalking
+africastalking
 python-dotenv
+psycopg2-binary
+
