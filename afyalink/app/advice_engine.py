@@ -74,14 +74,13 @@ def select_template(
     generic safe default) so the system ALWAYS returns something sensible,
     never crashes or sends nothing.
     """
-    # Normalize diabetes_type input to avoid mismatches from capitalization
-    # or stray whitespace (e.g., "Type 1" vs "type1"). Undiagnosed patients
-    # always get the same safe message regardless of other inputs.
-    dt = (diabetes_type or "").strip().lower()
-    if dt == "undiagnosed":
+    dt = (diabetes_type or "").strip().lower().replace(" ", "").replace("-", "")
+    if "undiagnosed" in dt or "notsure" in dt:
         diabetes_type_lookup = "undiagnosed"
     else:
         diabetes_type_lookup = dt
+
+    fz = food_zone if food_zone and food_zone != "Unknown" else "generic"
 
     query = db.query(AdviceTemplate).filter(
         AdviceTemplate.diabetes_type == diabetes_type_lookup,
@@ -93,7 +92,7 @@ def select_template(
     match = query.filter(
         AdviceTemplate.bp_class == bp_class,
         AdviceTemplate.risk_tier == risk_tier,
-        AdviceTemplate.food_zone == food_zone,
+        AdviceTemplate.food_zone == fz,
     ).first()
     if match:
         return match
