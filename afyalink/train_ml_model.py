@@ -24,13 +24,18 @@ from sklearn.metrics import classification_report, roc_auc_score
 import joblib
 import os
 
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CSV_PATH = os.path.join(BASE_DIR, "data", "pima.csv")
+MODEL_DIR = os.path.join(BASE_DIR, "model")
+MODEL_PATH = os.path.join(MODEL_DIR, "risk_model.joblib")
+
 COLUMNS = [
     "pregnancies", "glucose", "blood_pressure", "skin_thickness",
     "insulin", "bmi", "diabetes_pedigree", "age", "outcome",
 ]
 
 def main():
-    df = pd.read_csv("data/pima.csv", names=COLUMNS)
+    df = pd.read_csv(CSV_PATH, names=COLUMNS)
 
     # Features we can realistically get from our USSD flow: glucose, BP, age.
     # (We don't collect BMI/skin_thickness/insulin/pregnancies via USSD, so we
@@ -63,9 +68,9 @@ def main():
         "engine remains the safety-critical decision-maker."
     )
 
-    os.makedirs("model", exist_ok=True)
-    joblib.dump({"model": model, "feature_cols": feature_cols}, "model/risk_model.joblib")
-    print("\nSaved model to model/risk_model.joblib")
+    os.makedirs(MODEL_DIR, exist_ok=True)
+    joblib.dump({"model": model, "feature_cols": feature_cols}, MODEL_PATH)
+    print(f"\nSaved model to {MODEL_PATH}")
 
 
 if __name__ == "__main__":
