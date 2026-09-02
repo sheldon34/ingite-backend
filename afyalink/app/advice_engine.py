@@ -16,7 +16,57 @@ Why rules-based instead of ML/LLM for the decision itself:
    never a hallucinated or dangerous one.
 """
 from sqlalchemy.orm import Session
-from .models import AdviceTemplate
+from .models import AdviceTemplate, LocalFood
+
+
+def _food_tokens(food_text):
+    if isinstance(food_text, str):
+        return [part.strip().lower() for part in food_text.split(",") if part.strip()]
+    return [str(part).strip().lower() for part in (food_text or []) if str(part).strip()]
+
+
+def build_food_advice(db: Session, available_foods, food_zone: str) -> dict:
+    """Match reported foods to the reviewed catalog and produce bounded guidance."""
+    tokens = _food_tokens(available_foods)
+    foods = db.query(LocalFood).filter(
+        LocalFood.language == "en",
+        LocalFood.food_zone.in_([food_zone, "generic"]),
+    ).all()
+
+    matched = []
+    unknown = []
+    for token in tokens:
+        matches = [food for food in foods if token in food.local_name.lower()]
+        if matches:
+            best = next((food for food in matches if food.food_zone == food_zone), matches[0])
+            if best not in matched:
+                matched.append(best)
+        else:
+            unknown.append(token)
+
+    take = [food.local_name for food in matched if food.category in ("vegetable", "protein")]
+    starch = [food.local_name for food in matched if food.category == "starch"]
+    avoid_words = ("soda", "juice", "sugar", "candy", "cake", "biscuit", "mandazi", "mahamri", "sweetened")
+    limit = [food for food in matched if food.category == "starch"]
+    limit.extend(token for token in unknown if any(word in token for word in avoid_words))
+
+    parts = []
+    if take:
+        parts.append("Take: " + "; ".join(take) + ".")
+    if starch:
+        parts.append("Limit portions of: " + "; ".join(starch) + ". Pair with vegetables or protein.")
+    if limit and not starch:
+        parts.append("Avoid or limit: " + "; ".join(limit) + ".")
+    if unknown:
+        parts.append("Not recognized: " + "; ".join(unknown) + ". Ask a health worker before relying on it.")
+    if not parts:
+        parts.append("Choose vegetables and beans, fish, or lean meat if available. Limit sugary drinks and large starch portions.")
+
+    return {
+        "matched_foods": [food.local_name for food in matched],
+        "unknown_foods": unknown,
+        "message": "Food guidance: " + " ".join(parts),
+    }
 
 
 def classify_glucose(value: float) -> str:

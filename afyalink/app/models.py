@@ -61,6 +61,26 @@ class Reading(Base):
     patient = relationship("Patient", back_populates="readings")
 
 
+class FoodAvailability(Base):
+    __tablename__ = "food_availability"
+    id = Column(Integer, primary_key=True)
+    reading_id = Column(Integer, ForeignKey("readings.id"), nullable=False)
+    foods = Column(JSON, nullable=False)  # Foods reported as available for this reading
+    advice_text = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class FoodAuditLog(Base):
+    __tablename__ = "food_audit_log"
+    id = Column(Integer, primary_key=True)
+    food_id = Column(Integer, nullable=True)
+    action = Column(String, nullable=False)  # create | update | delete
+    medical_personnel_id = Column(String, nullable=False)
+    before_data = Column(JSON, nullable=True)
+    after_data = Column(JSON, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
 class MLRiskScore(Base):
     __tablename__ = "ml_risk_scores"
     id = Column(Integer, primary_key=True)

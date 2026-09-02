@@ -12,8 +12,9 @@ Run locally:
 Then point your Africa's Talking sandbox callback URL (via ngrok/pagekite) at
 POST http://<your-tunnel>/ussd
 """
-from fastapi import FastAPI, Form, Depends
+from fastapi import FastAPI, Form, Depends, Header, HTTPException
 from fastapi.responses import PlainTextResponse
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from sqlalchemy import inspect
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -30,7 +31,7 @@ load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
 from .database import SessionLocal, engine, Base, get_db
 from . import models
-from .advice_engine import build_advice
+from .advice_engine import build_advice, build_food_advice
 from .ml_risk import compute_risk
 from .sms import send_sms
 
@@ -70,6 +71,155 @@ FOOD_ZONE_MAP = {
     "Eastern": "eastern",
     "North Eastern": "eastern",
 }
+REGIONS_BY_FOOD_ZONE = {}
+for region, zone in FOOD_ZONE_MAP.items():
+    REGIONS_BY_FOOD_ZONE.setdefault(zone, []).append(region)
+
+
+class FoodInput(BaseModel):
+    food_zone: str = Field(..., min_length=1)
+    category: str = Field(..., min_length=1)
+    local_name: str = Field(..., min_length=1)
+    language: str = Field(default="en", min_length=2, max_length=10)
+    glycemic_note: str | None = None
+
+
+def _food_data(food: models.LocalFood) -> dict:
+    return {
+        "id": food.id,
+        "regions": REGIONS_BY_FOOD_ZONE.get(food.food_zone, [food.food_zone]),
+        "food_zone": food.food_zone,
+        "category": food.category,
+        "local_name": food.local_name,
+        "language": food.language,
+        "glycemic_note": food.glycemic_note,
+    }
+
+
+def _record_food_audit(
+    db: Session, food_id: int | None, action: str, personnel_id: str,
+    before_data: dict | None, after_data: dict | None,
+):
+    db.add(models.FoodAuditLog(
+        food_id=food_id, action=action, medical_personnel_id=personnel_id,
+        before_data=before_data, after_data=after_data,
+    ))
+
+
+def _require_medical_personnel(personnel_id: str | None) -> str:
+    if not personnel_id or not personnel_id.strip():
+        raise HTTPException(
+            status_code=401,
+            detail="X-Medical-Personnel-ID header is required.",
+        )
+    return personnel_id.strip()
+
+
+def _validate_food_input(food: FoodInput):
+    if food.category.lower() not in {"starch", "protein", "vegetable"}:
+        raise HTTPException(
+            status_code=422,
+            detail="category must be starch, protein, or vegetable.",
+        )
+
+
+@app.get("/admin/foods")
+def list_foods_by_region(
+    db: Session = Depends(get_db),
+    x_medical_personnel_id: str | None = Header(default=None, alias="X-Medical-Personnel-ID"),
+):
+    """Return the reviewed food catalog grouped for an admin dashboard."""
+    _require_medical_personnel(x_medical_personnel_id)
+    grouped = {region: [] for region in REGIONS}
+    grouped.setdefault("Generic", [])
+    for food in db.query(models.LocalFood).order_by(models.LocalFood.local_name).all():
+        item = _food_data(food)
+        for region in item["regions"]:
+            grouped.setdefault(region, []).append(item)
+    return {"regions": grouped}
+
+
+@app.post("/admin/foods", status_code=201)
+def create_food(
+    food: FoodInput,
+    db: Session = Depends(get_db),
+    x_medical_personnel_id: str | None = Header(default=None, alias="X-Medical-Personnel-ID"),
+):
+    personnel_id = _require_medical_personnel(x_medical_personnel_id)
+    _validate_food_input(food)
+    duplicate = db.query(models.LocalFood).filter_by(
+        food_zone=food.food_zone, local_name=food.local_name, language=food.language,
+    ).first()
+    if duplicate:
+        raise HTTPException(status_code=409, detail="Food already exists in this region.")
+    created = models.LocalFood(**food.model_dump())
+    db.add(created)
+    db.flush()
+    after_data = _food_data(created)
+    _record_food_audit(db, created.id, "create", personnel_id, None, after_data)
+    db.commit()
+    return after_data
+
+
+@app.put("/admin/foods/{food_id}")
+def update_food(
+    food_id: int,
+    food: FoodInput,
+    db: Session = Depends(get_db),
+    x_medical_personnel_id: str | None = Header(default=None, alias="X-Medical-Personnel-ID"),
+):
+    personnel_id = _require_medical_personnel(x_medical_personnel_id)
+    _validate_food_input(food)
+    existing = db.query(models.LocalFood).filter_by(id=food_id).first()
+    if not existing:
+        raise HTTPException(status_code=404, detail="Food not found.")
+    before_data = _food_data(existing)
+    for key, value in food.model_dump().items():
+        setattr(existing, key, value)
+    after_data = _food_data(existing)
+    _record_food_audit(db, existing.id, "update", personnel_id, before_data, after_data)
+    db.commit()
+    return after_data
+
+
+@app.delete("/admin/foods/{food_id}")
+def delete_food(
+    food_id: int,
+    db: Session = Depends(get_db),
+    x_medical_personnel_id: str | None = Header(default=None, alias="X-Medical-Personnel-ID"),
+):
+    personnel_id = _require_medical_personnel(x_medical_personnel_id)
+    existing = db.query(models.LocalFood).filter_by(id=food_id).first()
+    if not existing:
+        raise HTTPException(status_code=404, detail="Food not found.")
+    before_data = _food_data(existing)
+    db.delete(existing)
+    _record_food_audit(db, food_id, "delete", personnel_id, before_data, None)
+    db.commit()
+    return {"deleted": True, "id": food_id}
+
+
+@app.get("/admin/food-audit")
+def list_food_audit(
+    db: Session = Depends(get_db),
+    x_medical_personnel_id: str | None = Header(default=None, alias="X-Medical-Personnel-ID"),
+):
+    _require_medical_personnel(x_medical_personnel_id)
+    entries = db.query(models.FoodAuditLog).order_by(
+        models.FoodAuditLog.created_at.desc()
+    ).all()
+    return {"entries": [
+        {
+            "id": entry.id,
+            "food_id": entry.food_id,
+            "action": entry.action,
+            "medical_personnel_id": entry.medical_personnel_id,
+            "before": entry.before_data,
+            "after": entry.after_data,
+            "created_at": entry.created_at.isoformat() if entry.created_at else None,
+        }
+        for entry in entries
+    ]}
 
 
 # --------------------------------------------------------------------------
@@ -139,7 +289,7 @@ async def ussd_webhook(
             resp = _process_register_session(session, provided)
             return PlainTextResponse(resp, status_code=200)
         elif session["flow"] == "reading":
-            resp = _process_reading_session(session, provided)
+            resp = _process_reading_session(session, provided, db)
             return PlainTextResponse(resp, status_code=200)
     except USSDError as e:
         # End the session on validation error with an instructive message
@@ -355,7 +505,10 @@ def handle_event_payload(payload: dict) -> str:
                 db.close()
                 return "END Invalid glucose value."
 
-            process_reading(db, patient_obj, glucose, systolic, diastolic)
+            available_foods = pick(
+                reading, "availableFoods", "available_foods", "foods", "food"
+            )
+            process_reading(db, patient_obj, glucose, systolic, diastolic, available_foods)
             db.close()
             return "END Reading saved to backend database and advice processed."
         except Exception as e:
@@ -459,7 +612,7 @@ def _process_register_session(session: dict, inputs: list) -> str:
         return msg
 
 
-def _process_reading_session(session: dict, inputs: list) -> str:
+def _process_reading_session(session: dict, inputs: list, db: Session) -> str:
     """Process reading inputs (list excluding the initial '1')."""
     data = session.setdefault("data", {})
     step = session.get("step", 1)
@@ -500,18 +653,30 @@ def _process_reading_session(session: dict, inputs: list) -> str:
                 raise USSDError("Invalid BP format. Please dial again.")
             step = 4
         elif step == 4:
+            data["available_foods"] = val
+            step = 5
+        elif step == 5:
             # confirmation of reading
             if val == "1":
-                # save reading
+                patient = db.query(models.Patient).filter_by(
+                    phone_number=data.get("patient_phone")
+                ).first()
+                if not patient:
+                    raise USSDError("Patient not found. Please register them first.")
+                process_reading(
+                    db, patient, data.get("glucose"), data.get("systolic"),
+                    data.get("diastolic"), data.get("available_foods")
+                )
                 READINGS.append({
                     "patient_phone": data.get("patient_phone"),
                     "glucose": data.get("glucose"),
                     "systolic": data.get("systolic"),
                     "diastolic": data.get("diastolic"),
+                    "available_foods": data.get("available_foods"),
                     "timestamp": datetime.utcnow().isoformat(),
                 })
                 session.update({"flow": None, "step": 0, "data": {}})
-                return "END Reading saved successfully. Advice will be generated shortly."
+                return "END Reading saved successfully. Food and health advice was sent by SMS."
             else:
                 session.update({"flow": None, "step": 0, "data": {}})
                 return "END Reading cancelled."
@@ -525,18 +690,20 @@ def _process_reading_session(session: dict, inputs: list) -> str:
     if step == 3:
         return "CON Enter blood pressure as systolic/diastolic (e.g. 130/85), or 0 to skip:"
     if step == 4:
+        return "CON List available foods, separated by commas (e.g. beans, sukuma wiki, ugali):"
+    if step == 5:
         d = session["data"]
         bp = (
             "Not measured" if d.get("systolic") is None else f"{d.get('systolic')}/{d.get('diastolic')}"
         )
         msg = (
-            f"CON Please confirm reading:\nPhone: {d.get('patient_phone')}\nGlucose: {d.get('glucose')} mg/dL\nBP: {bp}\n1. Confirm\n2. Cancel"
+            f"CON Please confirm reading:\nPhone: {d.get('patient_phone')}\nGlucose: {d.get('glucose')} mg/dL\nBP: {bp}\nFoods: {d.get('available_foods')}\n1. Confirm\n2. Cancel"
         )
         return msg
 
 
 def handle_checkin(inputs, db: Session):
-    # 1 * patient_phone * glucose * bp(optional, 'skip' allowed)
+    # 1 * patient_phone * glucose * bp(optional, 'skip' allowed) * foods
     if len(inputs) == 1:
         return "CON Enter patient's phone number:"
     if len(inputs) == 2:
@@ -548,7 +715,9 @@ def handle_checkin(inputs, db: Session):
     if len(inputs) == 3:
         return "CON Enter blood pressure as systolic/diastolic (e.g. 130/85), or 0 to skip:"
     if len(inputs) == 4:
-        patient_phone, glucose_str, bp_str = inputs[1], inputs[2], inputs[3]
+        return "CON List available foods, separated by commas (e.g. beans, sukuma wiki, ugali):"
+    if len(inputs) == 5:
+        patient_phone, glucose_str, bp_str, available_foods = inputs[1], inputs[2], inputs[3], inputs[4]
         patient = db.query(models.Patient).filter_by(phone_number=patient_phone).first()
         if not patient:
             return "END Patient not found."
@@ -568,7 +737,7 @@ def handle_checkin(inputs, db: Session):
             except ValueError:
                 return "END Invalid BP format. Please dial again."
 
-        result = process_reading(db, patient, glucose, systolic, diastolic)
+        result = process_reading(db, patient, glucose, systolic, diastolic, available_foods)
         return f"END Reading saved.\nGlucose: {glucose} mg/dL\nAdvice sent by SMS."
 
     return "END Session error. Please dial again."
@@ -577,7 +746,7 @@ def handle_checkin(inputs, db: Session):
 # --------------------------------------------------------------------------
 # CORE BACKEND PIPELINE — this is the part that matters most for your build
 # --------------------------------------------------------------------------
-def process_reading(db: Session, patient: models.Patient, glucose: float, systolic, diastolic):
+def process_reading(db: Session, patient: models.Patient, glucose: float, systolic, diastolic, available_foods=None):
     """
     The full pipeline for a submitted reading:
     1. Save the reading
@@ -615,6 +784,15 @@ def process_reading(db: Session, patient: models.Patient, glucose: float, systol
         systolic=systolic, diastolic=diastolic, risk_tier=risk_result["risk_tier"],
         food_zone=patient.food_zone, language=patient.preferred_language, local_foods=local_foods,
     )
+
+    food_advice = build_food_advice(db, available_foods, patient.food_zone)
+    advice["food_advice"] = food_advice
+    advice["message"] += "\n" + food_advice["message"]
+    db.add(models.FoodAvailability(
+        reading_id=reading.id,
+        foods=available_foods if isinstance(available_foods, list) else [available_foods] if available_foods else [],
+        advice_text=food_advice["message"],
+    ))
 
     # --- SMS ---
     sms_result = send_sms(patient.phone_number, advice["message"])

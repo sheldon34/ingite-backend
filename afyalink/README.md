@@ -26,6 +26,11 @@ supplementary ML risk score and a timing-only insulin reminder system.
   dose for record-keeping only.
 - **SMS dispatch** (`app/sms.py`) — wraps Africa's Talking's SMS API, runs in
   mock mode (prints instead of sending) until you add real credentials.
+- **Available-food advice** — users can report foods they currently have during
+  a check-in. The backend matches them against the reviewed local-food catalog
+  and adds deterministic take/limit guidance to the reading SMS.
+- **Admin food catalog API** (`app/main.py`) — regional food listing plus
+  create/update/delete operations with a medical-personnel audit trail.
 - **Seed data** (`seed_data.py`) — starter local-food and advice-template
   content for a few food zones (Rift Valley, Nyanza, Coast, generic fallback).
 
@@ -64,6 +69,35 @@ uvicorn app.main:app --reload --port 8000
 Visit `http://localhost:8000/docs` for the auto-generated API docs, or
 `http://localhost:8000/health` to confirm it's running.
 
+## Admin food catalog API
+
+The frontend dashboard can load the reviewed food catalog grouped by region:
+
+```http
+GET /admin/foods
+X-Medical-Personnel-ID: clinician-42
+```
+
+Medical personnel can add, edit, and remove catalog entries with the same
+header. Every change is recorded in `food_audit_log`, including the staff ID,
+action, timestamp, and before/after values:
+
+```json
+{
+  "food_zone": "nyanza",
+  "category": "vegetable",
+  "local_name": "Sukuma wiki",
+  "language": "en",
+  "glycemic_note": "Low carbohydrate vegetable"
+}
+```
+
+Use `POST`, `PUT /admin/foods/{id}`, and `DELETE /admin/foods/{id}` for
+catalog changes, and `GET /admin/food-audit` for the review history. The
+header currently provides staff attribution for this prototype; production
+deployment must replace it with authenticated accounts and role-based access
+control before exposing these routes.
+
 ## Connecting to Africa's Talking
 
 1. Expose your local server to the internet for testing (e.g. `ngrok http 8000`
@@ -93,6 +127,16 @@ db = SessionLocal()
 patient = db.query(models.Patient).first()  # or create one
 result = process_reading(db, patient, glucose=145, systolic=130, diastolic=85)
 print(result["advice"]["message"])
+```
+
+Food-aware readings accept a comma-separated string or a list:
+
+```python
+result = process_reading(
+  db, patient, glucose=145, systolic=130, diastolic=85,
+  available_foods="beans, sukuma wiki, ugali",
+)
+print(result["advice"]["food_advice"]["message"])
 ```
 
 Or use the FastAPI TestClient to simulate raw USSD requests — see the
