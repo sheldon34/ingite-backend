@@ -8,5 +8,5 @@ apscheduler
 python-multipart
 africastalking
 python-dotenv
-psycopg2-binary
+psycopg[binary]
 

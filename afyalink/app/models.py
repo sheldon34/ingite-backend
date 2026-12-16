@@ -28,7 +28,7 @@ class Patient(Base):
     region = Column(String)
     county = Column(String)
     food_zone = Column(String)
-    preferred_language = Column(String, default="en")
+    preferred_language = Column(String, default="sw")
     consent_given = Column(Boolean, default=False)
     created_at = Column(DateTime, default=datetime.utcnow)
 
@@ -54,6 +54,7 @@ class Reading(Base):
     patient_id = Column(Integer, ForeignKey("patients.id"))
     chp_id = Column(Integer, ForeignKey("chps.id"), nullable=True)
     glucose_value = Column(Float)
+    reading_type = Column(String, nullable=False, default="random")  # fasting | post_meal | random
     systolic = Column(Integer, nullable=True)
     diastolic = Column(Integer, nullable=True)
     timestamp = Column(DateTime, default=datetime.utcnow)
@@ -111,7 +112,36 @@ class AdviceTemplate(Base):
     bp_class = Column(String)
     risk_tier = Column(String)
     food_zone = Column(String)
-    template_text = Column(Text)  # placeholders: {name} {starch} {protein} {veg}
+    reading_type = Column(String, nullable=False, default="random")
+    template_text = Column(Text)  # placeholders: {name} {starch} {protein} {veg} {water_line}
+
+
+class GlucoseThreshold(Base):
+    __tablename__ = "glucose_thresholds"
+    id = Column(Integer, primary_key=True)
+    reading_type = Column(String, nullable=False)
+    class_name = Column(String, nullable=False)
+    min_value = Column(Float, nullable=False)
+    max_value = Column(Float, nullable=True)
+    review_status = Column(String, nullable=False, default="pending_review")
+
+
+class ApprovedContent(Base):
+    __tablename__ = "approved_content"
+    id = Column(Integer, primary_key=True)
+    content_key = Column(String, unique=True, nullable=False)
+    content_text = Column(Text, nullable=False)
+    review_status = Column(String, nullable=False, default="pending_review")
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class PatientAuditLog(Base):
+    __tablename__ = "patient_audit_log"
+    id = Column(Integer, primary_key=True)
+    patient_id = Column(Integer, ForeignKey("patients.id"), nullable=False)
+    action = Column(String, nullable=False)
+    medical_personnel_id = Column(String, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
 
 
 class LocalFood(Base):

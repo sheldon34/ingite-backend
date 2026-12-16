@@ -8,15 +8,43 @@ IMPORTANT: These recommendations use authentic local names, evaluate nutritional
 (fiber, protein, complex carbs), and assess glycemic index (GI) and postprandial glucose impact.
 """
 from app.database import SessionLocal, engine, Base
-from app.models import AdviceTemplate, LocalFood
+from app.migrations import run_migrations
+from app.models import AdviceTemplate, ApprovedContent, GlucoseThreshold, LocalFood
 
 Base.metadata.create_all(bind=engine)
+run_migrations()
 db = SessionLocal()
 
 
 def clear_existing():
     db.query(AdviceTemplate).delete()
     db.query(LocalFood).delete()
+    db.query(GlucoseThreshold).delete()
+    db.query(ApprovedContent).delete()
+    db.commit()
+
+
+def seed_thresholds():
+    """Draft operational bands only; a clinician must review before deployment."""
+    bands = {
+        "fasting": [(0, 54, "Critical_Low"), (54, 70, "Low"), (70, 100, "Normal"),
+                    (100, 126, "Elevated"), (126, 250, "High"), (250, None, "Critical_High")],
+        "post_meal": [(0, 54, "Critical_Low"), (54, 70, "Low"), (70, 141, "Normal"),
+                      (141, 200, "Elevated"), (200, 300, "High"), (300, None, "Critical_High")],
+        "random": [(0, 54, "Critical_Low"), (54, 70, "Low"), (70, 140, "Normal"),
+                   (140, 200, "Elevated"), (200, 300, "High"), (300, None, "Critical_High")],
+    }
+    for reading_type, rows in bands.items():
+        for min_value, max_value, class_name in rows:
+            db.add(GlucoseThreshold(
+                reading_type=reading_type, class_name=class_name,
+                min_value=min_value, max_value=max_value, review_status="pending_review",
+            ))
+    db.add(ApprovedContent(
+        content_key="water_line",
+        content_text="Drink water through the day and avoid sugary drinks.",
+        review_status="approved",
+    ))
     db.commit()
 
 
@@ -283,6 +311,11 @@ def seed_templates():
         ))
 
     for t in templates:
+        t.reading_type = "random"
+        if t.glucose_class not in {"Critical_Low", "Critical_High"}:
+            t.template_text += " Food guidance: {starch}; {protein}; {veg}. {water_line}"
+        if len(t.template_text) > 459:
+            print(f"FLAG: template exceeds three SMS segments ({len(t.template_text)} chars): {t.id}")
         db.add(t)
     db.commit()
     print(f"Seeded {len(templates)} advice templates and local foods.")
@@ -291,6 +324,7 @@ def seed_templates():
 if __name__ == "__main__":
     clear_existing()
     seed_local_foods()
+    seed_thresholds()
     seed_templates()
     db.close()
     print("Seeding complete.")

@@ -16,7 +16,7 @@ from fastapi import FastAPI, Form, Depends, Header, HTTPException
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
-from sqlalchemy import inspect
+from sqlalchemy import cast, inspect, String
 from apscheduler.schedulers.background import BackgroundScheduler
 from datetime import datetime
 import logging
@@ -31,7 +31,8 @@ load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
 from .database import SessionLocal, engine, Base, get_db
 from . import models
-from .advice_engine import build_advice, build_food_advice
+from .migrations import run_migrations
+from .advice_engine import build_advice, build_food_advice, classify_glucose
 from .ml_risk import compute_risk
 from .sms import send_sms
 
@@ -39,6 +40,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("afyalink")
 
 Base.metadata.create_all(bind=engine)
+run_migrations()
 
 app = FastAPI(title="AfyaLink Backend")
 
@@ -82,6 +84,18 @@ class FoodInput(BaseModel):
     local_name: str = Field(..., min_length=1)
     language: str = Field(default="en", min_length=2, max_length=10)
     glycemic_note: str | None = None
+
+
+class DoctorPlanInput(BaseModel):
+    insulin_schedule_note: str | None = None
+    scheduled_reminder_times: list[str] = Field(default_factory=list)
+    diet_notes: str | None = None
+
+
+def _record_patient_audit(db, patient_id: int, action: str, personnel_id: str):
+    db.add(models.PatientAuditLog(
+        patient_id=patient_id, action=action, medical_personnel_id=personnel_id,
+    ))
 
 
 def _food_data(food: models.LocalFood) -> dict:
@@ -222,6 +236,170 @@ def list_food_audit(
     ]}
 
 
+def _masked_phone(phone: str) -> str:
+    if not phone or len(phone) < 7:
+        return "***"
+    return f"{phone[:4]} *** {phone[-3:]}"
+
+
+def _trend(readings, days: int) -> str:
+    cutoff = datetime.utcnow().timestamp() - days * 86400
+    values = [r.glucose_value for r in readings if r.timestamp and r.timestamp.timestamp() >= cutoff]
+    if len(values) < 2:
+        return "insufficient_data"
+    half = max(1, len(values) // 2)
+    delta = sum(values[-half:]) / half - sum(values[:half]) / half
+    return "increasing" if delta > 5 else "decreasing" if delta < -5 else "stable"
+
+
+def _patient_report(db: Session, patient: models.Patient, personnel_id: str) -> dict:
+    readings = db.query(models.Reading).filter_by(patient_id=patient.id).order_by(
+        models.Reading.timestamp.asc()
+    ).all()
+    grouped = {}
+    for reading_type in ("fasting", "post_meal", "random"):
+        typed = [r for r in readings if r.reading_type == reading_type]
+        class_counts = {}
+        for reading in typed:
+            class_name = classify_glucose(db, reading.glucose_value, reading_type)
+            class_counts[class_name] = class_counts.get(class_name, 0) + 1
+        grouped[reading_type] = {
+            "readings": [{
+                "id": r.id, "date": r.timestamp, "glucose": r.glucose_value,
+                "class": classify_glucose(db, r.glucose_value, reading_type),
+                "bp": {"systolic": r.systolic, "diastolic": r.diastolic}
+                if r.systolic is not None or r.diastolic is not None else None,
+            } for r in typed],
+            "summary": {
+                "count": len(typed),
+                "average": round(sum(r.glucose_value for r in typed) / len(typed), 2) if typed else None,
+                "min": min((r.glucose_value for r in typed), default=None),
+                "max": max((r.glucose_value for r in typed), default=None),
+                "class_share": {
+                    name: (class_counts.get(name, 0) / len(typed) if typed else 0)
+                    for name in (
+                        "Low", "Normal", "Elevated", "High",
+                        "Critical_Low", "Critical_High",
+                    )
+                },
+                "trend": {str(days): _trend(typed, days) for days in (7, 30, 90)},
+            },
+        }
+    bp_readings = [r for r in readings if r.systolic is not None and r.diastolic is not None]
+    risk_scores = db.query(models.MLRiskScore).join(models.Reading).filter(
+        models.Reading.patient_id == patient.id
+    ).order_by(models.MLRiskScore.computed_at.asc()).all()
+    advice = db.query(models.AdviceLog).join(models.Reading).filter(
+        models.Reading.patient_id == patient.id
+    ).order_by(models.AdviceLog.timestamp.desc()).all()
+    schedules = db.query(models.InsulinSchedule).filter_by(patient_id=patient.id).all()
+    reminders = db.query(models.InsulinReminderLog).filter_by(patient_id=patient.id).order_by(
+        models.InsulinReminderLog.sent_at.desc()
+    ).all()
+    _record_patient_audit(db, patient.id, "report_generated", personnel_id)
+    db.commit()
+    return {
+        "generated_at": datetime.utcnow(),
+        "generated_by": personnel_id,
+        "profile": {
+            "id": patient.id, "phone": patient.phone_number, "age": patient.age,
+            "diabetes_type": patient.diabetes_type, "region": patient.region,
+            "food_zone": patient.food_zone, "registration_date": patient.created_at,
+        },
+        "readings": grouped,
+        "bp_summary": {
+            "count": len(bp_readings),
+            "average_systolic": round(sum(r.systolic for r in bp_readings) / len(bp_readings), 2) if bp_readings else None,
+            "average_diastolic": round(sum(r.diastolic for r in bp_readings) / len(bp_readings), 2) if bp_readings else None,
+            "latest": {"systolic": bp_readings[-1].systolic, "diastolic": bp_readings[-1].diastolic}
+            if bp_readings else None,
+        },
+        "ml_risk_history": [{
+            "reading_id": score.reading_id, "risk_tier": score.risk_tier,
+            "probability": score.probability, "model_version": score.model_version,
+            "confidence": "high" if next(
+                (r for r in readings if r.id == score.reading_id), None
+            ).reading_type == "post_meal" else "lower",
+            "experimental": True, "computed_at": score.computed_at,
+        } for score in risk_scores],
+        "advice_messages": [{
+            "text": item.advice_text_sent, "date": item.timestamp, "sms_status": item.sms_status,
+        } for item in advice],
+        "insulin": {
+            "schedules": [{
+                "note": schedule.prescribed_dose_note, "scheduled_times": schedule.scheduled_times,
+                "diet_notes": schedule.diet_notes, "active": schedule.active,
+            } for schedule in schedules] if patient.diabetes_type == "type1" else [],
+            "reminder_adherence": {
+                "sent": len(reminders),
+                "delivered": sum(1 for reminder in reminders if reminder.sms_status == "delivered"),
+            } if patient.diabetes_type == "type1" else None,
+        },
+        "clinical_disclaimer": "Data summary for clinician review. Not a treatment recommendation.",
+    }
+
+
+@app.get("/admin/patients")
+def list_patients(
+    search: str | None = None,
+    db: Session = Depends(get_db),
+    x_medical_personnel_id: str | None = Header(default=None, alias="X-Medical-Personnel-ID"),
+):
+    _require_medical_personnel(x_medical_personnel_id)
+    query = db.query(models.Patient)
+    if search:
+        term = f"%{search.strip()}%"
+        query = query.filter(
+            models.Patient.phone_number.ilike(term)
+            | models.Patient.region.ilike(term)
+            | models.Patient.diabetes_type.ilike(term)
+            | cast(models.Patient.age, String).ilike(term)
+        )
+    patients = query.order_by(models.Patient.created_at.desc()).all()
+    return {"patients": [{
+        "id": p.id, "phone": _masked_phone(p.phone_number), "age": p.age,
+        "type": p.diabetes_type, "region": p.region,
+        "last_reading_date": max((r.timestamp for r in p.readings), default=None),
+    } for p in patients]}
+
+
+@app.get("/admin/patients/{patient_id}/report")
+def patient_report(
+    patient_id: int,
+    db: Session = Depends(get_db),
+    x_medical_personnel_id: str | None = Header(default=None, alias="X-Medical-Personnel-ID"),
+):
+    personnel_id = _require_medical_personnel(x_medical_personnel_id)
+    patient = db.query(models.Patient).filter_by(id=patient_id).first()
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient not found.")
+    return _patient_report(db, patient, personnel_id)
+
+
+@app.post("/admin/patients/{patient_id}/plan")
+def record_patient_plan(
+    patient_id: int,
+    plan: DoctorPlanInput,
+    db: Session = Depends(get_db),
+    x_medical_personnel_id: str | None = Header(default=None, alias="X-Medical-Personnel-ID"),
+):
+    personnel_id = _require_medical_personnel(x_medical_personnel_id)
+    patient = db.query(models.Patient).filter_by(id=patient_id).first()
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient not found.")
+    if patient.diabetes_type != "type1" and plan.insulin_schedule_note:
+        raise HTTPException(status_code=422, detail="Insulin schedule notes are only stored for Type 1 patients.")
+    schedule = models.InsulinSchedule(
+        patient_id=patient.id, prescribed_dose_note=plan.insulin_schedule_note,
+        scheduled_times=plan.scheduled_reminder_times, diet_notes=plan.diet_notes,
+        prescribing_doctor_note=personnel_id,
+    )
+    db.add(schedule)
+    _record_patient_audit(db, patient.id, "doctor_plan_recorded", personnel_id)
+    db.commit()
+    return {"id": schedule.id, "stored": True, "reminder_times": schedule.scheduled_times}
+
+
 # --------------------------------------------------------------------------
 # USSD WEBHOOK
 # --------------------------------------------------------------------------
@@ -343,7 +521,7 @@ def handle_registration(inputs, db: Session, chp_phone: str):
         new_patient = models.Patient(
             phone_number=patient_phone, age=age, diabetes_type=diabetes_type,
             region=region, county=county, food_zone=food_zone,
-            preferred_language="en", consent_given=True,
+            preferred_language="sw", consent_given=True,
         )
         db.add(new_patient)
         db.commit()
@@ -439,7 +617,7 @@ def handle_event_payload(payload: dict) -> str:
                     region=pick(patient, "region") or "Unknown",
                     county=pick(patient, "county") or "Unknown",
                     food_zone=pick(patient, "foodZone", "food_zone", "generic"),
-                    preferred_language=pick(patient, "preferredLanguage", "preferred_language", "en"),
+                    preferred_language=pick(patient, "preferredLanguage", "preferred_language", "sw"),
                     consent_given=bool(pick(patient, "consentGiven", "consent_given", True)),
                 )
                 db.add(patient_obj)
@@ -688,9 +866,9 @@ def _process_reading_session(session: dict, inputs: list, db: Session) -> str:
     if step == 2:
         return "CON Enter glucose reading (mg/dL):"
     if step == 3:
-        return "CON Enter blood pressure as systolic/diastolic (e.g. 130/85), or 0 to skip:"
+        return "CON Andika shinikizo la damu kama systolic/diastolic mfano 130/85, au 0 ukikataa:"
     if step == 4:
-        return "CON List available foods, separated by commas (e.g. beans, sukuma wiki, ugali):"
+        return "CON Andika vyakula vilivyopo, vikitenganishwa kwa koma (k.m. ndengu, sukuma wiki, ugali wa mtama):"
     if step == 5:
         d = session["data"]
         bp = (
@@ -713,9 +891,9 @@ def handle_checkin(inputs, db: Session):
             return "END Patient not found. Please register them first."
         return "CON Enter glucose reading (mg/dL):"
     if len(inputs) == 3:
-        return "CON Enter blood pressure as systolic/diastolic (e.g. 130/85), or 0 to skip:"
+        return "CON Andika shinikizo la damu kama systolic/diastolic mfano 130/85, au 0 ukikataa:"
     if len(inputs) == 4:
-        return "CON List available foods, separated by commas (e.g. beans, sukuma wiki, ugali):"
+        return "CON Andika vyakula vilivyopo, vikitenganishwa kwa koma (k.m. ndengu, sukuma wiki, ugali wa mtama):"
     if len(inputs) == 5:
         patient_phone, glucose_str, bp_str, available_foods = inputs[1], inputs[2], inputs[3], inputs[4]
         patient = db.query(models.Patient).filter_by(phone_number=patient_phone).first()
@@ -746,7 +924,10 @@ def handle_checkin(inputs, db: Session):
 # --------------------------------------------------------------------------
 # CORE BACKEND PIPELINE — this is the part that matters most for your build
 # --------------------------------------------------------------------------
-def process_reading(db: Session, patient: models.Patient, glucose: float, systolic, diastolic, available_foods=None):
+def process_reading(
+    db: Session, patient: models.Patient, glucose: float, systolic, diastolic,
+    available_foods=None, reading_type: str = "random",
+):
     """
     The full pipeline for a submitted reading:
     1. Save the reading
@@ -756,15 +937,20 @@ def process_reading(db: Session, patient: models.Patient, glucose: float, systol
     4. Send SMS
     5. If urgent, log/trigger a CHP alert
     """
+    if reading_type not in {"fasting", "post_meal", "random"}:
+        raise HTTPException(status_code=422, detail="reading_type must be fasting, post_meal, or random.")
     reading = models.Reading(
         patient_id=patient.id, glucose_value=glucose, systolic=systolic, diastolic=diastolic,
+        reading_type=reading_type,
     )
     db.add(reading)
     db.commit()
     db.refresh(reading)
 
     # --- ML risk score (supplementary, parallel to rules classification) ---
-    risk_result = compute_risk(glucose=glucose, systolic=systolic, age=patient.age)
+    risk_result = compute_risk(
+        glucose=glucose, systolic=systolic, age=patient.age, reading_type=reading_type,
+    )
     ml_score = models.MLRiskScore(
         reading_id=reading.id, risk_tier=risk_result["risk_tier"],
         probability=risk_result["probability"], model_version="pima-v1-demo",
@@ -783,11 +969,31 @@ def process_reading(db: Session, patient: models.Patient, glucose: float, systol
         db=db, name=None, diabetes_type=patient.diabetes_type, glucose_value=glucose,
         systolic=systolic, diastolic=diastolic, risk_tier=risk_result["risk_tier"],
         food_zone=patient.food_zone, language=patient.preferred_language, local_foods=local_foods,
+        reading_type=reading_type,
     )
 
-    food_advice = build_food_advice(db, available_foods, patient.food_zone)
+    food_advice = build_food_advice(
+        db, available_foods, patient.food_zone, preferred_language=patient.preferred_language
+    )
     advice["food_advice"] = food_advice
-    advice["message"] += "\n" + food_advice["message"]
+    template_includes_food = advice.pop("_template_includes_food", False)
+    if advice["glucose_class"] in {"Critical_Low", "Critical_High"} or advice["bp_class"] == "Critical":
+        advice["message"] = (
+            "See your health worker now. "
+            + ("Take something sugary right now and contact your health worker."
+               if advice["glucose_class"] == "Critical_Low" else
+               "This reading may be dangerous; seek urgent help.")
+        )
+    else:
+        advice["message"] += "\n" + food_advice["message"]
+        if template_includes_food:
+            advice["message"] = advice["message"].replace(
+                "\n" + food_advice["message"], ""
+            )
+        if len(advice["message"]) > 459:
+            logger.warning("Advice template output exceeds three SMS segments: %d characters",
+                           len(advice["message"]))
+            advice["message"] = advice["message"][:456] + "..."
     db.add(models.FoodAvailability(
         reading_id=reading.id,
         foods=available_foods if isinstance(available_foods, list) else [available_foods] if available_foods else [],

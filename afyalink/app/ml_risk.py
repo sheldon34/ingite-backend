@@ -13,6 +13,9 @@ import logging
 _MODEL_PATH = os.path.join(os.path.dirname(__file__), "..", "model", "risk_model.joblib")
 _model_bundle = None
 MODEL_VERSION = "pima-v1-demo"
+# The training data is the Pima dataset's 2-hour glucose test context. It is
+# experimental: post_meal is the closest supported context; other reading
+# types are explicitly labeled lower confidence in API/report responses.
 
 
 def _load_model():
@@ -26,7 +29,7 @@ def _load_model():
     return _model_bundle
 
 
-def compute_risk(glucose: float, systolic: int, age: int) -> dict:
+def compute_risk(glucose: float, systolic: int, age: int, reading_type: str = "post_meal") -> dict:
     """
     Returns {"risk_tier": "Low"|"Moderate"|"High", "probability": float}
 
@@ -35,6 +38,7 @@ def compute_risk(glucose: float, systolic: int, age: int) -> dict:
     If BP wasn't measured this visit, falls back to a neutral value.
     """
     logger = logging.getLogger("afyalink.ml_risk")
+    confidence = "high" if reading_type == "post_meal" else "lower"
     try:
         bundle = _load_model()
         model = bundle["model"]
@@ -52,10 +56,12 @@ def compute_risk(glucose: float, systolic: int, age: int) -> dict:
         else:
             tier = "High"
 
-        return {"risk_tier": tier, "probability": round(probability, 3)}
+        return {"risk_tier": tier, "probability": round(probability, 3), "confidence": confidence,
+                "experimental": True}
     except Exception as e:
         # If the model fails to load or predict (e.g., missing custom module),
         # log the error and return a neutral "Moderate" risk so the pipeline
         # continues to send advice/SMS.
         logger.exception("ML model failure: %s", e)
-        return {"risk_tier": "Moderate", "probability": 0.5}
+        return {"risk_tier": "Moderate", "probability": 0.5, "confidence": confidence,
+                "experimental": True}

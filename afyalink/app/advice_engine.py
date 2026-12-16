@@ -16,7 +16,7 @@ Why rules-based instead of ML/LLM for the decision itself:
    never a hallucinated or dangerous one.
 """
 from sqlalchemy.orm import Session
-from .models import AdviceTemplate, LocalFood
+from .models import AdviceTemplate, ApprovedContent, GlucoseThreshold, LocalFood
 
 
 def _food_tokens(food_text):
@@ -25,11 +25,49 @@ def _food_tokens(food_text):
     return [str(part).strip().lower() for part in (food_text or []) if str(part).strip()]
 
 
-def build_food_advice(db: Session, available_foods, food_zone: str) -> dict:
+def _localize_rural_swahili(text: str) -> str:
+    if not text:
+        return text
+
+    replacements = {
+        "Take:": "Kula:",
+        "Limit portions of:": "Punguza kiasi cha:",
+        "Pair with vegetables or protein.": "Chukua na mboga au protini.",
+        "Avoid or limit:": "Epuka au punguza:",
+        "Not recognized:": "Hilo chakula halijatambuliwa:",
+        "Ask a health worker before relying on it.": "Uliza mhudumu wa afya kabla ya kukitumia.",
+        "Choose vegetables and beans, fish, or lean meat if available.": "Chagua mboga, maharagwe, samaki au nyama nyepesi ikiwa zinapatikana.",
+        "Limit sugary drinks and large starch portions.": "Punguza vinywaji vyenye sukari na ugali mwingi.",
+        "Food guidance:": "Ushauri wa chakula:",
+        "contact your health worker": "wasiliana na mhudumu wako wa afya",
+        "blood pressure": "shinikizo la damu",
+        "sugar": "sukari",
+        "high": "kiko juu",
+        "low": "kiko chini",
+        "normal": "sawa",
+        "vegetables": "mboga",
+        "protein": "protini",
+        "starch": "ugali / vyakula vya wanga",
+        "water": "maji",
+        "avoid": "epuka",
+        "limit": "punguza",
+    }
+
+    localized = text
+    for source, target in replacements.items():
+        localized = localized.replace(source, target)
+    return localized
+
+
+def build_food_advice(db: Session, available_foods, food_zone: str, preferred_language: str = "sw") -> dict:
     """Match reported foods to the reviewed catalog and produce bounded guidance."""
     tokens = _food_tokens(available_foods)
+    langs = []
+    if preferred_language:
+        langs.append(str(preferred_language).lower())
+    langs.extend(["en", "sw"])
     foods = db.query(LocalFood).filter(
-        LocalFood.language == "en",
+        LocalFood.language.in_(list(dict.fromkeys(langs))),
         LocalFood.food_zone.in_([food_zone, "generic"]),
     ).all()
 
@@ -52,36 +90,36 @@ def build_food_advice(db: Session, available_foods, food_zone: str) -> dict:
 
     parts = []
     if take:
-        parts.append("Take: " + "; ".join(take) + ".")
+        parts.append("Kula: " + "; ".join(take) + ".")
     if starch:
-        parts.append("Limit portions of: " + "; ".join(starch) + ". Pair with vegetables or protein.")
+        parts.append("Punguza kiasi cha: " + "; ".join(starch) + ". Chukua na mboga au protini.")
     if limit and not starch:
-        parts.append("Avoid or limit: " + "; ".join(limit) + ".")
+        parts.append("Epuka au punguza: " + "; ".join(limit) + ".")
     if unknown:
-        parts.append("Not recognized: " + "; ".join(unknown) + ". Ask a health worker before relying on it.")
+        parts.append("Hilo chakula halijatambuliwa: " + "; ".join(unknown) + ". Uliza mhudumu wa afya kabla ya kukitumia.")
     if not parts:
-        parts.append("Choose vegetables and beans, fish, or lean meat if available. Limit sugary drinks and large starch portions.")
+        parts.append("Chagua mboga, maharagwe, samaki au nyama nyepesi ikiwa zinapatikana. Punguza vinywaji vyenye sukari na ugali mwingi.")
 
+    guidance = "Ushauri wa chakula: " + " ".join(parts)
     return {
         "matched_foods": [food.local_name for food in matched],
         "unknown_foods": unknown,
-        "message": "Food guidance: " + " ".join(parts),
+        "message": _localize_rural_swahili(guidance),
     }
 
 
-def classify_glucose(value: float) -> str:
-    if value < 54:
-        return "Critical_Low"
-    elif value < 70:
-        return "Low"
-    elif value <= 99:
-        return "Normal"
-    elif value <= 125:
-        return "Elevated"
-    elif value <= 250:
-        return "High"
-    else:
-        return "Critical_High"
+def classify_glucose(db: Session, value: float, reading_type: str = "random") -> str:
+    """Classify using clinician-reviewable persisted draft thresholds."""
+    thresholds = db.query(GlucoseThreshold).filter(
+        GlucoseThreshold.reading_type == reading_type,
+        GlucoseThreshold.review_status.in_(("pending_review", "approved")),
+    ).order_by(GlucoseThreshold.min_value).all()
+    for threshold in thresholds:
+        if value >= threshold.min_value and (
+            threshold.max_value is None or value < threshold.max_value
+        ):
+            return threshold.class_name
+    return "High" if value >= 126 else "Normal"
 
 
 def classify_bp(systolic: int, diastolic: int) -> str:
@@ -117,6 +155,7 @@ def select_template(
     risk_tier: str,
     food_zone: str,
     language: str,
+    reading_type: str = "random",
 ) -> AdviceTemplate:
     """
     Looks up the best-matching pre-approved template.
@@ -138,11 +177,12 @@ def select_template(
         AdviceTemplate.language == language,
     )
 
-    # Try exact match including bp + risk_tier + food_zone
+    # Exact match, then relax food_zone, risk_tier, bp_class, and reading_type.
     match = query.filter(
         AdviceTemplate.bp_class == bp_class,
         AdviceTemplate.risk_tier == risk_tier,
         AdviceTemplate.food_zone == fz,
+        AdviceTemplate.reading_type == reading_type,
     ).first()
     if match:
         return match
@@ -152,6 +192,7 @@ def select_template(
         AdviceTemplate.bp_class == bp_class,
         AdviceTemplate.risk_tier == risk_tier,
         AdviceTemplate.food_zone == "generic",
+        AdviceTemplate.reading_type == reading_type,
     ).first()
     if match:
         return match
@@ -160,11 +201,19 @@ def select_template(
     match = query.filter(
         AdviceTemplate.bp_class == bp_class,
         AdviceTemplate.food_zone == "generic",
+        AdviceTemplate.reading_type == reading_type,
     ).first()
     if match:
         return match
 
     # Relax bp_class too — glucose class + diabetes type is the bare minimum
+    match = query.filter(
+        AdviceTemplate.food_zone == "generic",
+        AdviceTemplate.reading_type == reading_type,
+    ).first()
+    if match:
+        return match
+
     match = query.filter(AdviceTemplate.food_zone == "generic").first()
     if match:
         return match
@@ -191,30 +240,48 @@ def build_advice(
     food_zone: str,
     language: str,
     local_foods: dict,
+    reading_type: str = "random",
 ) -> dict:
     """
     Main entry point: classify -> lookup -> fill template.
     Returns a dict with everything the caller (main.py) needs to log and send.
     """
-    glucose_class = classify_glucose(glucose_value)
+    glucose_class = classify_glucose(db, glucose_value, reading_type)
     bp_class = classify_bp(systolic, diastolic)
     urgent = is_urgent(glucose_class, bp_class, risk_tier)
 
     template = select_template(
-        db, diabetes_type, glucose_class, bp_class, risk_tier, food_zone, language
+        db, diabetes_type, glucose_class, bp_class, risk_tier, food_zone, language,
+        reading_type,
     )
 
-    filled_text = template.template_text.format(
-        name=name or "there",
-        starch=local_foods.get("starch", "your usual starch"),
-        protein=local_foods.get("protein", "beans or fish"),
-        veg=local_foods.get("vegetable", "vegetables"),
+    water = db.query(ApprovedContent).filter_by(
+        content_key="water_line", review_status="approved"
+    ).first()
+    water_line = water.content_text if water else "Drink water through the day and avoid sugary drinks."
+    template_includes_food = any(
+        placeholder in template.template_text
+        for placeholder in ("{starch}", "{protein}", "{veg}")
     )
+    filled_text = template.template_text.format(
+        name=name or "mwenyewe",
+        starch=local_foods.get("starch", "ugali wa kawaida"),
+        protein=local_foods.get("protein", "maharagwe au samaki"),
+        veg=local_foods.get("vegetable", "mboga"),
+        water_line=water_line,
+    )
+    if glucose_class not in {"Critical_Low", "Critical_High"} and water_line not in filled_text:
+        filled_text = f"{filled_text} {water_line}"
+
+    if language and str(language).lower() in {"sw", "swa", "ki_sw", "swahili"}:
+        filled_text = _localize_rural_swahili(filled_text)
 
     return {
         "glucose_class": glucose_class,
         "bp_class": bp_class,
         "urgent": urgent,
         "template_id": template.id,
+        "reading_type": reading_type,
         "message": filled_text,
+        "_template_includes_food": template_includes_food,
     }

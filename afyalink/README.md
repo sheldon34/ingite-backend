@@ -31,6 +31,12 @@ supplementary ML risk score and a timing-only insulin reminder system.
   and adds deterministic take/limit guidance to the reading SMS.
 - **Admin food catalog API** (`app/main.py`) — regional food listing plus
   create/update/delete operations with a medical-personnel audit trail.
+- **Reading-type thresholds** — fasting, post-meal, and random readings use
+  `glucose_thresholds` rows seeded as `pending_review` drafts. These numbers
+  are not clinically confirmed.
+- **Clinician patient reports** — `/admin/patients` and
+  `/admin/patients/{id}/report` provide a data summary only; the plan endpoint
+  stores what a doctor entered and never generates treatment or dose advice.
 - **Seed data** (`seed_data.py`) — starter local-food and advice-template
   content for a few food zones (Rift Valley, Nyanza, Coast, generic fallback).
 
@@ -45,6 +51,18 @@ supplementary ML risk score and a timing-only insulin reminder system.
   hackathon, not clinically validated. Retrain on real, consented Kenyan
   patient data once available — `train_ml_model.py` is written so this is a
   drop-in swap of the CSV, not a rewrite.
+- The Pima model uses the dataset's glucose test and is not validated for every
+  reading context. Risk is experimental and highest-confidence only for
+  `post_meal`; fasting and random readings are labeled lower confidence. It
+  must not guide insulin dosing.
+- Draft glucose bands are informed by ADA Standards of Care (hypoglycemia
+  thresholds and commonly used fasting/post-meal targets) and WHO diabetes
+  guidance. The source documents do not define every `Elevated`, `High`, or
+  `Critical_High` boundary used here; local protocols, pregnancy, age,
+  medicines, and comorbidities may require different thresholds. A clinician
+  must verify every seeded row before use. References:
+  [ADA Standards of Care](https://diabetesjournals.org/care/issue/49/Supplement_1)
+  and [WHO diabetes guidance](https://www.who.int/health-topics/diabetes).
 - **Insulin dosage is never calculated or suggested anywhere in this system.**
   `InsulinSchedule.prescribed_dose_note` stores what a doctor already
   prescribed, for record-keeping only — the automated reminder message is a
@@ -98,6 +116,24 @@ header currently provides staff attribution for this prototype; production
 deployment must replace it with authenticated accounts and role-based access
 control before exposing these routes.
 
+## Clinician patient report API
+
+All patient endpoints require `X-Medical-Personnel-ID`. Patient list phone
+numbers are masked; the report contains the full number and records report
+generation in `patient_audit_log`:
+
+```http
+GET /admin/patients?search=nyanza
+GET /admin/patients/42/report
+POST /admin/patients/42/plan
+```
+
+The plan accepts `insulin_schedule_note`, `scheduled_reminder_times`, and
+`diet_notes`. These are stored clinician entries; the service never creates a
+dose or treatment recommendation. This repository is backend-only; a separate
+dashboard should use these typed contracts for its Patients list/report view,
+charts, printable export, loading/error/empty states, and prototype-auth label.
+
 ## Connecting to Africa's Talking
 
 1. Expose your local server to the internet for testing (e.g. `ngrok http 8000`
@@ -145,9 +181,13 @@ docstring examples in `app/main.py`.
 ## Moving to Postgres
 
 The default is SQLite (`afyalink.db`) for zero-config local running. To use
-Postgres, set:
+Postgres with Docker Compose, the backend connects to the `db` service by its
+Compose service name. Do not use `localhost` as the database host inside the
+backend container. Compose builds the URL from `POSTGRES_USER`,
+`POSTGRES_PASSWORD`, and `POSTGRES_DB`; to override it, set `DATABASE_URL` to a
+Postgres URL whose host is `db`:
 ```bash
-export DATABASE_URL="postgresql://user:pass@host/afyalink"
+export DATABASE_URL="postgresql+psycopg://user:pass@db:5432/afyalink"
 ```
 The SQLAlchemy models in `app/models.py` are compatible with both.
 

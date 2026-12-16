@@ -1,0 +1,6 @@
+.env
+.env.*
+.db
+.git
+_pycache_/
+*.py[cod]
